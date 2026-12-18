@@ -111,6 +111,7 @@ const {
 const { paste } = require("./paste");
 const { portalDisplay, portalSource } = require("./gnome");
 const { createShare, primarySource } = require("./share");
+const { displayHint, pinTaskDisplay } = require("./controls/task-display");
 const { Login, LOGIN_FLAG } = require("./login");
 const {
   pointerMode,
@@ -290,9 +291,16 @@ function problem(message) {
   );
 }
 const primary = () => screen.getPrimaryDisplay();
+let taskDisplay, selectingDisplay;
+function bindTaskDisplay(next) {
+  if (taskDisplay === next) return;
+  taskDisplay = next;
+  sharing.end();
+  ui("releaseDisplay");
+}
 // On GNOME the person picks which display to share.
 const shared = () => {
-  if (!driver.gnome) return primary();
+  if (!driver.gnome) return taskDisplay?.check() || primary();
   const display = portalDisplay(screen.getAllDisplays(), driver.portal.bounds);
   if (!display) throw Error("Can't verify the display selected in GNOME.");
   return display;
@@ -306,7 +314,10 @@ const guard = new Guard({
       (mac && !systemPreferences.isTrustedAccessibilityClient(false))
     )
       return null;
-    const display = primary();
+    // A UIA snapshot has its own async foreground lookup. Until it can take
+    // an expected HWND/PID, use visual verification only for a pinned turn.
+    if (taskDisplay) return null;
+    const display = shared();
     if (mac) return display.bounds;
     if (linux && display.scaleFactor !== 1) return null;
     return linux
@@ -322,7 +333,7 @@ const guard = new Guard({
     const allowed = await approve(proposal, tr, {
       locale,
       display: shared(),
-      anchor: driver.gnome ? undefined : layout.anchor(),
+      anchor: driver.gnome || taskDisplay ? undefined : layout.anchor(),
       globalKeys: !driver.gnome,
       listen: spoken ? listenForAnswer : undefined,
       onEnd: (why, question) => {
@@ -1050,12 +1061,15 @@ function clearOverlay() {
   }
 }
 const sharing = createShare(async () => {
+  const pinned = taskDisplay;
   const selected = driver.gnome && driver.portal.bounds;
   if (driver.gnome && !selected) return null;
   const sources = await desktopCapturer.getSources({
     types: ["screen"],
     thumbnailSize: { width: 0, height: 0 },
   });
+  if (taskDisplay !== pinned) return null;
+  if (pinned) return pinned.source(sources);
   if (!driver.gnome)
     return primarySource(sources, primary().id, driver.primaryScreen);
   return selected === driver.portal.bounds
@@ -1067,6 +1081,8 @@ function cancel() {
   guard.reset(numbers.active);
   disarm();
   epoch++;
+  selectingDisplay = undefined;
+  bindTaskDisplay(undefined);
   ui("cancel");
   if (!numbers.active) clearOverlay();
 }
@@ -1102,6 +1118,8 @@ function finish(message, kind = "done") {
   }
   guard.reset(numbers.active);
   restPointer();
+  selectingDisplay = undefined;
+  bindTaskDisplay(undefined);
   visibility?.restore();
   presence?.setToolTip(voice ? listeningTip() : "Opensky");
   disarm();
@@ -1190,6 +1208,8 @@ const media = (kind, arg) =>
     ? unseen.read(() => takeMedia(kind, arg))
     : takeMedia(kind, arg);
 async function takeMedia(kind, arg) {
+  const pinned = taskDisplay;
+  pinned?.check();
   if (driver.gnome && kind === "record") shared();
   if (compositor && kind !== "record") {
     let img = await capture();
@@ -1219,15 +1239,21 @@ async function takeMedia(kind, arg) {
     requests.set(id, (value, error) => {
       clearTimeout(timer);
       requests.delete(id);
-      if (error) reject(Error(error));
-      else resolve(value);
+      try {
+        if (error) throw Error(error);
+        if (pinned !== taskDisplay) throw Error("Cancelled");
+        pinned?.check();
+        resolve(value);
+      } catch (e) {
+        reject(e);
+      }
     });
     ui("media", { id, kind, arg, fresh: driver.gnome && kind === "record" });
   });
 }
 function mark(s) {
   if (!overlay || overlay.isDestroyed()) return;
-  if (!overlay.isVisible()) overlay.setBounds(shared().bounds);
+  if (taskDisplay || !overlay.isVisible()) overlay.setBounds(shared().bounds);
   overlay.showInactive();
   overlay.webContents.send("mark", s);
   clearTimeout(clearMarks);
@@ -1243,7 +1269,7 @@ async function showPointer({ x, y }) {
   if (!overlay || overlay.isDestroyed()) return;
   clearTimeout(pointerTimer);
   clearTimeout(clearMarks);
-  if (!overlay.isVisible()) overlay.setBounds(shared().bounds);
+  if (taskDisplay || !overlay.isVisible()) overlay.setBounds(shared().bounds);
   pointing = true;
   overlay.setContentProtection(true);
   overlay.showInactive();
@@ -1342,8 +1368,10 @@ async function runBatch(steps, localOnly, resolveStep) {
 async function keyboardTarget(signal, expected) {
   signal.throwIfAborted();
   let target;
-  if (process.platform === "win32") target = driver.active();
-  else if (mac) target = await settledWindow(frontWindow, expected, delay);
+  if (process.platform === "win32") {
+    target = driver.active();
+    if (taskDisplay && !taskDisplay.hasWindow(target)) target = null;
+  } else if (mac) target = await settledWindow(frontWindow, expected, delay);
   else if (driver.keyboardTarget) target = await driver.keyboardTarget(signal);
   else return null;
   signal.throwIfAborted();
@@ -1355,14 +1383,21 @@ async function execute(steps, localOnly, resolveStep) {
   if (!localOnly) shortcuts.reset();
   const token = epoch;
   const { signal } = guard;
-  const bounds = compositor ? await driver.monitor() : primary().bounds;
+  const pinned = taskDisplay;
+  const bounds = compositor ? await driver.monitor() : shared().bounds;
+  const inside = ({ x, y }) =>
+    x >= bounds.x &&
+    x < bounds.x + bounds.width &&
+    y >= bounds.y &&
+    y < bounds.y + bounds.height;
   let last = await cursor(),
     result = "";
   const check = async (reviewed = false) => {
     if (token !== epoch) throw Error("Cancelled");
     const current = await cursor();
     if (reviewed && !ownPointer) last = current;
-    if (token !== epoch) throw Error("Cancelled");
+    if (token !== epoch || taskDisplay !== pinned) throw Error("Cancelled");
+    pinned?.check();
     if (tookMouse(last, current) || bar.isFocused() || driver.typing())
       throw Error("Paused · You took control");
     return current;
@@ -1388,7 +1423,7 @@ async function execute(steps, localOnly, resolveStep) {
       const x = ((last.x - bounds.x) * 1000) / bounds.width,
         y = ((last.y - bounds.y) * 1000) / bounds.height;
       if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
-        throw Error("Pointer outside the primary display.");
+        throw Error("Pointer outside the selected display.");
       s = { ...s, x, y };
     }
     // Bind each key step before review. An earlier click may legitimately
@@ -1404,7 +1439,10 @@ async function execute(steps, localOnly, resolveStep) {
         throw Error(tr("Paused · The target changed. Ask again."));
       // A focus lookup can itself await a helper. Check takeover again.
       await check();
-      if (process.platform === "win32" && driver.active() !== target)
+      if (
+        process.platform === "win32" &&
+        (driver.active() !== target || (pinned && !pinned.hasWindow(target)))
+      )
         throw Error(tr("Paused · The target changed. Ask again."));
     };
     // It arrives while the target is checked, and before any question.
@@ -1491,12 +1529,19 @@ async function execute(steps, localOnly, resolveStep) {
     if (ownPointer && (a === "move" || pointerInput)) {
       // Without a place, it means where the person is pointing.
       const at = p || (await check());
+      if (pinned && !inside(at))
+        throw Error("Pointer outside the selected display.");
       if (p) last = p;
       await shown;
       await check();
       if (pointerInput && visibility.park(at)) await delay(35);
       if (a.includes("click") && !localOnly) await guard.recheck(before, s);
-      const send = (place) => {
+      const send = async (place) => {
+        if (pinned) {
+          const current = await check();
+          if (!inside(current))
+            throw Error("Pointer outside the selected display.");
+        }
         if (a === "scroll") return driver.scroll(s.dy);
         tapPointer();
         return driver.click(
@@ -1675,8 +1720,22 @@ function connect() {
       acted = false;
       return isWorkflow(text) ? runWorkflow(text, true) : undefined;
     },
-    observe: (frame, share = true) =>
-      guard.observe(frame, share && config.shareControls === true),
+    observe: async (frame, share = true) => {
+      const pinned = taskDisplay;
+      const { signal } = guard;
+      const front = pinned && driver.active();
+      const hints = await guard.observe(
+        frame,
+        share && config.shareControls === true,
+      );
+      if (pinned) {
+        signal.throwIfAborted();
+        if (taskDisplay !== pinned) throw Error("Cancelled");
+        pinned.check();
+        if (front !== driver.active() || !pinned.hasWindow(front)) return "";
+      }
+      return hints;
+    },
     point: (text) => guard.point(text, config.language),
     partial: (text) => ui("partial", text),
     numbers: (text) => {
@@ -1767,7 +1826,12 @@ ipcMain.on("audio", (_, bytes) => {
   else live?.audio(bytes);
 });
 ipcMain.handle("voice", async (event, automatic = false) => {
-  if (event.sender !== bar?.webContents) return;
+  if (
+    event.sender !== bar?.webContents ||
+    selectingDisplay !== undefined ||
+    taskDisplay
+  )
+    return;
   // Trying the voice in setup uses the same microphone, and nothing else.
   if (setup?.trial) {
     if (mac) {
@@ -1805,7 +1869,7 @@ async function startListening(requested, automatic) {
       if (automatic) return Promise.reject(Error("Cancelled"));
       throw error;
     });
-  if (requested !== epoch) return;
+  if (requested !== epoch || selectingDisplay !== undefined) return;
   request = "";
   const client = connect();
   if (requested !== epoch) return;
@@ -1821,6 +1885,7 @@ async function startListening(requested, automatic) {
     );
     try {
       await client.voiceReady();
+      if (requested !== epoch || selectingDisplay !== undefined) return;
     } catch (error) {
       if (requested !== epoch) return;
       stop();
@@ -2023,6 +2088,24 @@ async function run(input) {
     // Only grant a release window to Enter already held at submission.
     // A button submit or a later keypress must use the normal input guard.
     const enterHeld = driver.enterHeld?.();
+    const canSelect =
+      process.platform === "win32" &&
+      !saved &&
+      !step &&
+      !voice &&
+      !isLive(provider()) &&
+      typeof driver.windowBounds === "function" &&
+      (displayHint(input).length > 0 || screen.getAllDisplays().length > 1);
+    if (canSelect) selectingDisplay = token;
+    const intended = canSelect
+      ? bar?.isFocused()
+        ? previous
+        : driver.active()
+      : null;
+    const owner = intended && driver.windowOwner(intended);
+    const pinned = canSelect
+      ? pinTaskDisplay(screen, driver, input, intended)
+      : null;
     // Wayland has no local control map. Don't open GNOME's screen-sharing
     // dialog just to report that a number command has no matching control.
     if (!localWorkflow && (command === undefined || !compositor))
@@ -2031,6 +2114,20 @@ async function run(input) {
     if (enterHeld) {
       await waitInputRelease(token);
       if (token !== epoch) return;
+    }
+
+    if (canSelect) {
+      if (voice || selectingDisplay !== token) return;
+      if (
+        bar?.isFocused() ||
+        (intended &&
+          (!owner ||
+            driver.active() !== intended ||
+            driver.windowOwner(intended) !== owner))
+      )
+        throw Error(tr("Display changed. Ask again."));
+      pinned.check();
+      bindTaskDisplay(pinned);
     }
 
     if (saved) {
@@ -2062,11 +2159,19 @@ async function run(input) {
         arm();
         status(tr("Looking at your screen"));
       }
-      if (await guard.point(input, config.language)) {
-        if (token === epoch) finish(tr("Marked"));
+      const { signal } = guard;
+      const marked = !pinned && (await guard.point(input, config.language));
+      if (token !== epoch || signal.aborted) return;
+      if (marked) {
+        finish(tr("Marked"));
         return;
       }
-      if (token !== epoch) return;
+      if (
+        pinned &&
+        (taskDisplay !== pinned || selectingDisplay !== token || voice)
+      )
+        return;
+      pinned?.check();
       if (!configured()) {
         finish(tr("Couldn’t find that on your screen."), "reply");
         return;
@@ -2277,6 +2382,10 @@ else
     screen.on("display-metrics-changed", displayChanged);
     screen.on("display-removed", displayChanged);
     if (waylandOnly) screen.on("display-added", displayChanged);
+    else if (process.platform === "win32")
+      screen.on("display-added", () => {
+        if (selectingDisplay !== undefined || taskDisplay) displayChanged();
+      });
     // A login launch waits in the tray; the shortcut and tray menu still work.
     bar.once("ready-to-show", () => {
       barReady = true;

@@ -4,11 +4,15 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { EventEmitter } = require("node:events");
+const { createRequire } = require("node:module");
+const { compileFunction } = require("node:vm");
 const { setImmediate: tick } = require("node:timers/promises");
 
-function loadCommand(t, Client, driver = {}, cursor) {
+function loadCommand(t, Client, driver = {}, cursor, desktop) {
   const ipcMain = new EventEmitter();
-  ipcMain.handle = () => {};
+  ipcMain.handle = (name, fn) => {
+    if (desktop && name === "voice") desktop.voice = fn;
+  };
   if (driver.gnome) t.after(() => ipcMain.emit("stop", {}));
   // Load the real command handler with no desktop, credentials, or provider.
   function stub(name, exports) {
@@ -31,7 +35,8 @@ function loadCommand(t, Client, driver = {}, cursor) {
       on() {},
     },
     globalShortcut: { isRegistered: () => true, unregister() {} },
-    screen: { getCursorScreenPoint: cursor },
+    screen: { getCursorScreenPoint: cursor, ...desktop?.screen },
+    desktopCapturer: { getSources: desktop?.sources },
   });
   stub("../app/updates", { Updates: class {} });
   stub("../app/native", driver);
@@ -47,7 +52,21 @@ function loadCommand(t, Client, driver = {}, cursor) {
   stub("../app/codex", { Subscription: Client });
   const main = require.resolve("../app/main");
   t.after(() => delete require.cache[main]);
-  require("../app/main");
+  if (desktop) {
+    desktop.ipc = ipcMain;
+    compileFunction(
+      fs.readFileSync(main, "utf8") +
+        "\nbar=desktop.bar; previous=desktop.previous; visibility={park:()=>false,restore(){}}; desktop.capture=(callback)=>sharing.answer(callback); desktop.pres=()=>voice;",
+      ["require", "__dirname", "process", "desktop"],
+      { filename: main },
+    )(
+      createRequire(main),
+      path.dirname(main),
+      { platform: "win32", env: {}, argv: [] },
+      desktop,
+    );
+    t.after(() => ipcMain.emit("stop", { sender: desktop.bar.webContents }));
+  } else require("../app/main");
   const [command] = ipcMain.listeners("command");
   return command;
 }
@@ -176,3 +195,85 @@ test("GNOME asks to share for workflow replay only", async (t) => {
   assert.equal(requests, 1);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)), {});
 });
+
+for (const unplug of [false, true]) {
+  test(`#371 real typed handler: ${unplug ? "disconnect during enumeration denies capture" : "explicit secondary with primary foreground"}`, async (t) => {
+    const main = {
+      id: 1,
+      bounds: { x: 0, y: 0, width: 800, height: 600 },
+      scaleFactor: 1.5,
+    };
+    const left = {
+      id: 2,
+      bounds: { x: -800, y: 0, width: 800, height: 600 },
+      scaleFactor: 1,
+    };
+    let displays = [main, left];
+    const images = [];
+    const screens = [
+      { display_id: "1", id: "screen:0:0", fixture: "PRIMARY ONLY" },
+      { display_id: "2", id: "screen:1:0", fixture: "SECONDARY ONLY" },
+    ];
+    const desktop = {
+      previous: "A",
+      bar: {
+        isFocused: () => false,
+        isDestroyed: () => false,
+        webContents: {
+          send(_, name, data) {
+            if (name === "media") {
+              desktop.capture((result) => {
+                const video = result?.video;
+                desktop.ipc.emit(
+                  "result",
+                  { sender: this },
+                  data.id,
+                  video?.fixture,
+                  video ? undefined : "Capture refused",
+                );
+              });
+            }
+          },
+        },
+      },
+      screen: {
+        getPrimaryDisplay: () => main,
+        getAllDisplays: () => displays,
+        dipToScreenRect: (_, r) => r,
+      },
+      sources: async () => {
+        if (unplug) displays = [main];
+        return screens;
+      },
+    };
+    class Client {
+      constructor(_, c) {
+        this.c = c;
+        this.interrupt = c.cancel;
+      }
+      async ask() {
+        const frame = await this.c.frame();
+        await this.c.observe(frame);
+        images.push(frame);
+      }
+      fail() {}
+      close() {}
+    }
+    const input = loadCommand(
+      t,
+      Client,
+      {
+        active: () => "A",
+        windowOwner: () => 55,
+        windowBounds: () => main.bounds,
+      },
+      () => ({ x: 100, y: 100 }),
+      desktop,
+    );
+    await input(
+      { sender: desktop.bar.webContents },
+      "Describe the second monitor",
+    );
+    assert.deepEqual(images, unplug ? [] : ["SECONDARY ONLY"]);
+  });
+}

@@ -117,6 +117,52 @@ function windows() {
   );
   const send = lib.func("uint32_t SendInput(uint32_t, const void *, int)");
   const active = lib.func("void *GetForegroundWindow()");
+  const rect = lib.func("int GetWindowRect(void *, void *)");
+  const getOwner = lib.func(
+    "uint32_t GetWindowThreadProcessId(void *, void *)",
+  );
+  function windowOwner(window) {
+    const buffer = Buffer.alloc(4);
+    return window && getOwner(window, buffer) ? buffer.readUInt32LE() : 0;
+  }
+  const visible = lib.func("int IsWindowVisible(void *)");
+  const minimized = lib.func("int IsIconic(void *)");
+  const titleOf = lib.func("int GetWindowTextW(void *, void *, int)");
+  let enumerate;
+  function windowBounds(window) {
+    const b = Buffer.alloc(16);
+    if (!window || !visible(window) || minimized(window) || !rect(window, b))
+      return;
+    const x = b.readInt32LE(0),
+      y = b.readInt32LE(4);
+    return { x, y, width: b.readInt32LE(8) - x, height: b.readInt32LE(12) - y };
+  }
+  function visibleWindows() {
+    if (!enumerate) {
+      const proc = ffi.proto("int TaskWindowProc(void *, intptr_t)");
+      enumerate = lib.func("EnumWindows", "int", [
+        ffi.pointer(proc),
+        "intptr_t",
+      ]);
+    }
+    const result = [];
+    enumerate((handle) => {
+      if (windowBounds(handle)) {
+        const b = Buffer.alloc(2048);
+        const n = titleOf(handle, b, b.length / 2);
+        const title = b.toString("utf16le", 0, n * 2).trim();
+        if (title && !/^opensky(?: dev)?$/i.test(title)) {
+          const parts = title.split(/\s+[-–—]\s+/u);
+          result.push({
+            handle,
+            labels: [title, ...(parts.length > 1 ? [parts.at(-1)] : [])],
+          });
+        }
+      }
+      return 1;
+    }, 0);
+    return result;
+  }
   const focus = lib.func("int SetForegroundWindow(void *)");
   const held = lib.func("int16_t GetAsyncKeyState(int)");
   const metric = lib.func("int GetSystemMetrics(int)");
@@ -142,6 +188,9 @@ function windows() {
   }
   return {
     active,
+    windowBounds,
+    windowOwner,
+    visibleWindows,
     focus,
     typing: () => windowsTyping(held),
     pressing: () => [1, 2, 4].some((button) => held(button) < 0),
