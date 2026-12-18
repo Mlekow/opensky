@@ -629,6 +629,9 @@ sky.on("ui", async (name, data) => {
     case "release":
       release();
       break;
+    case "releaseDisplay":
+      releaseDisplay();
+      break;
     case "cancel":
       if (recorder?.state === "recording") recorder.stop();
       break;
